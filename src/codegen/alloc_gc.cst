@@ -5,7 +5,7 @@ let is i32 as INT_MAX with imut = 2147483647;
 
 // === Graph coloring register allocator v2 (-O1) ===
 // Iterative Register Coalescing (George & Appel, 1996)
-// Bit matrix interference, George coalescing, optimistic coloring (Briggs)
+// Interference as neighbour lists, George coalescing, optimistic coloring (Briggs)
 
 fn gc_mark_callee(reg as i32, ctx as *core.AllocCtx) as void {
     if (reg == 3) { ctx.used_callee_mask = ctx.used_callee_mask | 1; }
@@ -15,68 +15,103 @@ fn gc_mark_callee(reg as i32, ctx as *core.AllocCtx) as void {
     if (reg == 15) { ctx.used_callee_mask = ctx.used_callee_mask | 16; }
 }
 
-// --- Bit matrix helpers ---
-// The bit index is non-negative (i, j, n are vreg indices), so shifting and
-// masking replace a signed division by 8 — which compiles to a shift plus a
-// sign correction — on every one of the millions of pair queries.
-fn bm_set(matrix as *u8, n as i32, i as i32, j as i32) as void {
-    let is i64 as bit = cast(i64, i) * cast(i64, n) + cast(i64, j);
-    let is i64 as byte_idx = bit >> 3;
-    let is i32 as bit_off = cast(i32, bit & 7);
-    let is *u8 as bp = cast(*u8, cast(i64, matrix) + byte_idx);
-    *bp = cast(u8, cast(i32, *bp) | (1 << bit_off));
-    // Symmetric
-    let is i64 as bit2 = cast(i64, j) * cast(i64, n) + cast(i64, i);
-    let is i64 as byte_idx2 = bit2 >> 3;
-    let is i32 as bit_off2 = cast(i32, bit2 & 7);
-    let is *u8 as bp2 = cast(*u8, cast(i64, matrix) + byte_idx2);
-    *bp2 = cast(u8, cast(i32, *bp2) | (1 << bit_off2));
-}
-
-fn bm_test(matrix as *u8, n as i32, i as i32, j as i32) as i32 {
-    let is i64 as bit = cast(i64, i) * cast(i64, n) + cast(i64, j);
-    let is i64 as byte_idx = bit >> 3;
-    let is i32 as bit_off = cast(i32, bit & 7);
-    let is *u8 as bp = cast(*u8, cast(i64, matrix) + byte_idx);
-    return (cast(i32, *bp) >> bit_off) & 1;
-}
-
-// --- Adjacency-list index over the interference graph ---
-// The bit matrix stays the authoritative O(1) pair-membership oracle (every
-// bm_test pair query keeps using it). These per-node neighbor LISTS exist only to
-// replace the O(n) `while (nb < n) bm_test(v, nb)` enumeration scans with an
-// O(degree) walk — the source of the allocator's O(n^2) cost on big functions.
-// The graph is sparse (short live ranges), so degree << n.
+// --- Interference graph ---
+// Per-node neighbour lists, and nothing else: the graph is sparse, and an n x n
+// bit matrix beside it only answered "are these two neighbours?". That is asked
+// about one node at a time, so the node's neighbours are stamped once
+// (adj_mark) and each answer is a load (adj_has).
 //
 // File-level state (the allocator runs one function at a time per process;
-// parallel workers are separate processes). Built once after the interference
-// sweep and updated on coalesce edge additions (the only post-build mutation).
-// gadj_on=0 disables the lists (dense function or pool overflow) → callers fall
-// back to the matrix scan, which is always complete.
-let is *i32 as gadj_head with mut = cast(*i32, 0);   // [n] first link per node, -1 = none
-let is *i32 as gadj_nbr  with mut = cast(*i32, 0);   // [cap] neighbor vreg at this link
-let is *i32 as gadj_nxt  with mut = cast(*i32, 0);   // [cap] next link, -1 = end
-let is i32  as gadj_top  with mut = 0;               // bump cursor into nbr/nxt
+// parallel workers are separate processes).
+//
+// A list is a chain of 8-word blocks: seven neighbours and, in word 0, the last
+// entry of the older block (-1 = none). An entry is a position in the pool, so
+// head[x] is x's newest neighbour and adj_nxt goes back in time, seven entries
+// for each block it has to wait for.
+let is *i32 as gadj_head with mut = cast(*i32, 0);   // [n] newest entry per node, -1 = none
+let is *i32 as gadj_pool with mut = cast(*i32, 0);   // [cap] the blocks
+let is i32  as gadj_top  with mut = 0;               // first unused block's position
 let is i32  as gadj_cap  with mut = 0;
-let is i32  as gadj_on   with mut = 0;
+let is *i32 as gadj_mark with mut = cast(*i32, 0);   // [n] == gadj_stamp: a neighbour of gadj_of
+let is i32  as gadj_stamp with mut = 0;
+let is i32  as gadj_of   with mut = 0;               // the node marked, -1 = none
 
-// Add undirected edge (u,v) = two directed links. On overflow, disable the index
-// (fall back to matrix scans for the rest of this function). Caller still does
-// bm_set, so the matrix stays complete.
+fn adj_init(n as i32) as void {
+    gadj_head = cast(*i32, d.opt_alloc(cast(i64, n) * 4));
+    gadj_mark = cast(*i32, d.opt_alloc(cast(i64, n) * 4));
+    core.memzero(cast(*u8, gadj_mark), cast(i64, n) * 4);
+    let is i32 as i with mut = 0;
+    while (i < n) { gadj_head[i] = cast(i32, 0 - 1); i = i + 1; }
+    gadj_cap = n * 16 + 64;
+    gadj_pool = cast(*i32, d.opt_alloc(cast(i64, gadj_cap) * 4));
+    gadj_top = 0;
+    gadj_stamp = 0;
+    gadj_of = cast(i32, 0 - 1);
+}
+
+fn adj_free() as void {
+    d.opt_free(cast(*u8, gadj_head));
+    d.opt_free(cast(*u8, gadj_pool));
+    d.opt_free(cast(*u8, gadj_mark));
+    gadj_head = cast(*i32, 0);
+    gadj_pool = cast(*i32, 0);
+    gadj_mark = cast(*i32, 0);
+}
+
+fn _adj_grow() as void {
+    let is i32 as ncap = gadj_cap * 2;
+    let is *i32 as np = cast(*i32, d.opt_alloc(cast(i64, ncap) * 4));
+    let is i32 as k with mut = 0;
+    while (k < gadj_top) { np[k] = gadj_pool[k]; k = k + 1; }
+    d.opt_free(cast(*u8, gadj_pool));
+    gadj_pool = np;
+    gadj_cap = ncap;
+}
+
+fn adj_nbr(e as i32) as i32 { return gadj_pool[e]; }
+fn adj_nxt(e as i32) as i32 {
+    let is i32 as p = e - 1;
+    if ((p & 7) == 0) { return gadj_pool[p]; }
+    return p;
+}
+
+fn _adj_push(x as i32, y as i32) as void {
+    let is i32 as h with mut = gadj_head[x];
+    if (h < 0 || (h & 7) == 7) {
+        if (gadj_top + 8 > gadj_cap) { _adj_grow(); }
+        gadj_pool[gadj_top] = h;
+        h = gadj_top;
+        gadj_top = gadj_top + 8;
+    }
+    h = h + 1;
+    gadj_pool[h] = y;
+    gadj_head[x] = h;
+}
+
+// Add the undirected edge (u,v), which must not be there yet.
 fn adj_add_edge(u as i32, v as i32) as void {
-    if (gadj_on == 0) { return; }
-    if (gadj_top + 2 > gadj_cap) { gadj_on = 0; return; }
-    let is i32 as k = gadj_top;
-    let is *i32 as nb1 = cast(*i32, cast(i64, gadj_nbr) + cast(i64, k) * 4);  *nb1 = v;
-    let is *i32 as nx1 = cast(*i32, cast(i64, gadj_nxt) + cast(i64, k) * 4);
-    let is *i32 as h1  = cast(*i32, cast(i64, gadj_head) + cast(i64, u) * 4);
-    *nx1 = *h1;  *h1 = k;
-    let is i32 as k2 = k + 1;
-    let is *i32 as nb2 = cast(*i32, cast(i64, gadj_nbr) + cast(i64, k2) * 4); *nb2 = u;
-    let is *i32 as nx2 = cast(*i32, cast(i64, gadj_nxt) + cast(i64, k2) * 4);
-    let is *i32 as h2  = cast(*i32, cast(i64, gadj_head) + cast(i64, v) * 4);
-    *nx2 = *h2;  *h2 = k2;
-    gadj_top = k + 2;
+    _adj_push(u, v);
+    _adj_push(v, u);
+    if (gadj_of == u) { gadj_mark[v] = gadj_stamp; }
+    if (gadj_of == v) { gadj_mark[u] = gadj_stamp; }
+}
+
+// Make x the node adj_has answers for.
+fn adj_mark(x as i32) as void {
+    if (gadj_of == x) { return; }
+    gadj_of = x;
+    gadj_stamp = gadj_stamp + 1;
+    let is i32 as st = gadj_stamp;
+    let is i32 as k with mut = gadj_head[x];
+    while (k >= 0) {
+        gadj_mark[adj_nbr(k)] = st;
+        k = adj_nxt(k);
+    }
+}
+
+fn adj_has(y as i32) as i32 {
+    if (gadj_mark[y] == gadj_stamp) { return 1; }
+    return 0;
 }
 
 // --- resolve_alias with path compression ---
@@ -279,9 +314,6 @@ fn gc2_get_iv(intervals as *core.LiveInterval, idx as i32) as *core.LiveInterval
 // dest is written, except STORE and COPY (dest is the address, a read) and CMOV
 // (dest is read and written: its false value is preloaded into it).
 
-let is *i32 as _lv_edges with mut = cast(*i32, 0);   // recorded pairs, for the adjacency index
-let is i32 as _lv_ecnt with mut = 0;
-let is i32 as _lv_ecap with mut = 0;
 
 fn _lv_reads_dest(op as i32) as i32 {
     if (op == d.IR_STORE || op == d.IR_COPY || op == d.IR_CMOV) { return 1; }
@@ -345,28 +377,16 @@ fn _lv_opv(o as *d.Operand, n as i32) as i32 {
 // The register class of each vreg while _lv_build runs (null: one class).
 let is *i32 as _lv_cls with mut = cast(*i32, 0);
 
-fn _lv_edge(matrix as *u8, n as i32, degree as *i32, a as i32, b as i32) as void {
+// An edge between a, the node adj_mark was last given, and b.
+fn _lv_edge(degree as *i32, a as i32, b as i32) as void {
     if (a == b || a < 0 || b < 0) { return; }
     // a general register and an xmm never share a register: no edge, and no
     // degree that would make either look harder to color than it is
     if (cast(i64, _lv_cls) != 0 && _lv_cls[a] != _lv_cls[b]) { return; }
-    if (bm_test(matrix, n, a, b) == 1) { return; }
-    bm_set(matrix, n, a, b);
+    if (gadj_mark[b] == gadj_stamp) { return; }
+    adj_add_edge(a, b);
     degree[a] = degree[a] + 1;
     degree[b] = degree[b] + 1;
-    if (_lv_ecnt + 2 > _lv_ecap) {
-        let is i32 as ncap with mut = _lv_ecap * 2;
-        if (ncap < 1024) { ncap = 1024; }
-        let is *i32 as ne = cast(*i32, d.opt_alloc(cast(i64, ncap) * 4));
-        let is i32 as k with mut = 0;
-        while (k < _lv_ecnt) { ne[k] = _lv_edges[k]; k = k + 1; }
-        if (cast(i64, _lv_edges) != 0) { d.opt_free(cast(*u8, _lv_edges)); }
-        _lv_edges = ne;
-        _lv_ecap = ncap;
-    }
-    _lv_edges[_lv_ecnt] = a;
-    _lv_edges[_lv_ecnt + 1] = b;
-    _lv_ecnt = _lv_ecnt + 2;
 }
 
 // Edges from `def` to every vreg in `live`, except `skip`.
@@ -383,7 +403,7 @@ fn _low_idx(low as i64) as i32 {
     return j;
 }
 
-fn _lv_edges_to_live(matrix as *u8, n as i32, degree as *i32, live as *i64, words as i32, def as i32, skip as i32) as void {
+fn _lv_edges_to_live(degree as *i32, live as *i64, words as i32, def as i32, skip as i32) as void {
     let is i32 as w with mut = 0;
     while (w < words) {
         // Set bits only, lowest first: the same edges in the same order.
@@ -391,16 +411,15 @@ fn _lv_edges_to_live(matrix as *u8, n as i32, degree as *i32, live as *i64, word
         while (bits != 0) {
             let is i64 as low = bits & (0 - bits);
             let is i32 as v = w * 64 + _low_idx(low);
-            if (v != def && v != skip) { _lv_edge(matrix, n, degree, def, v); }
+            if (v != def && v != skip) { _lv_edge(degree, def, v); }
             bits = bits ^ low;
         }
         w = w + 1;
     }
 }
 
-fn _lv_build(func as *d.IRFunction, n as i32, matrix as *u8, degree as *i32) as void {
+fn _lv_build(func as *d.IRFunction, n as i32, degree as *i32) as void {
     let is i32 as words = (n + 63) / 64;
-    _lv_ecnt = 0;
     _lv_cls = cast(*i32, 0);
     if (cast(i64, func.vreg_class) != 0 && n <= func.vreg_count) { _lv_cls = func.vreg_class; }
 
@@ -559,9 +578,10 @@ fn _lv_build(func as *d.IRFunction, n as i32, matrix as *u8, degree as *i32) as 
                     // the same register class.
                     let is i32 as skip with mut = 0 - 1;
                     if (y.op == d.IR_MOV && u1 >= 0 && d.vreg_class_get(func, u1) == d.vreg_class_get(func, dv)) { skip = u1; }
-                    _lv_edges_to_live(matrix, n, degree, live, words, dv, skip);
-                    if (u1 != skip && _lv_tie_src1(y) == 0) { _lv_edge(matrix, n, degree, dv, u1); }
-                    _lv_edge(matrix, n, degree, dv, u2);
+                    adj_mark(dv);
+                    _lv_edges_to_live(degree, live, words, dv, skip);
+                    if (u1 != skip && _lv_tie_src1(y) == 0) { _lv_edge(degree, dv, u1); }
+                    _lv_edge(degree, dv, u2);
                     _lv_clr(live, dv);
                 }
                 if (u1 >= 0) { _lv_set(live, u1); }
@@ -578,9 +598,10 @@ fn _lv_build(func as *d.IRFunction, n as i32, matrix as *u8, degree as *i32) as 
     let is i32 as v with mut = 0;
     while (v < n) {
         if (_lv_has(in_bs, v) == 1) {
+            adj_mark(v);
             let is i32 as v2 with mut = v + 1;
             while (v2 < n) {
-                if (_lv_has(in_bs, v2) == 1) { _lv_edge(matrix, n, degree, v, v2); }
+                if (_lv_has(in_bs, v2) == 1) { _lv_edge(degree, v, v2); }
                 v2 = v2 + 1;
             }
         }
@@ -605,20 +626,23 @@ fn _lv_build(func as *d.IRFunction, n as i32, matrix as *u8, degree as *i32) as 
 // becomes MV_WAIT + the step it failed at. It is retried once a node it depends
 // on is woken — wake[x] records the last step x's degree fell below K (or x
 // absorbed a merge); waking x also wakes its neighbours, since the George test
-// of a move reads the degrees of its endpoint's neighbours. Without the
-// adjacency index everything wakes at once (_gc_wake_all).
+// of a move reads the degrees of its endpoint's neighbours.
 let is i32 as MV_WAIT with imut = 100;
-let is i32 as _gc_wake_all with mut = 0;
 
 fn _gc_wake(x as i32, step as i32, wake as *i32) as void {
     wake[x] = step;
-    if (gadj_on == 0) { _gc_wake_all = step; return; }
-    let is i32 as k with mut = *(cast(*i32, cast(i64, gadj_head) + cast(i64, x) * 4));
+    let is i32 as k with mut = gadj_head[x];
     while (k >= 0) {
-        let is i32 as y = *(cast(*i32, cast(i64, gadj_nbr) + cast(i64, k) * 4));
-        wake[y] = step;
-        k = *(cast(*i32, cast(i64, gadj_nxt) + cast(i64, k) * 4));
+        wake[adj_nbr(k)] = step;
+        k = adj_nxt(k);
     }
+}
+
+// Are a and b neighbours? b is the node marked if neither is.
+fn _gc_adjacent(a as i32, b as i32) as i32 {
+    if (gadj_of == a) { return adj_has(b); }
+    adj_mark(b);
+    return adj_has(a);
 }
 
 // Active or postponed: the move may still be coalesced.
@@ -748,17 +772,13 @@ fn graph_coloring_alloc_v2(func as *d.IRFunction, ctx as *core.AllocCtx) as void
     ga_abi_slot[0] = 8;  ga_abi_slot[1] = 7;  ga_abi_slot[2] = cast(i32, 0 - 1);
     ga_abi_slot[3] = cast(i32, 0 - 1); ga_abi_slot[4] = 4; ga_abi_slot[5] = 5;
 
-    // === Build bit matrix interference graph ===
-    let is i64 as bm_bits = cast(i64, n) * cast(i64, n);
-    let is i64 as bm_bytes = (bm_bits + 7) / 8;
-    let is *u8 as matrix = cast(*u8, d.opt_alloc(bm_bytes));
-    // mmap returns zeroed pages for large allocs — skip redundant memzero
-    if (bm_bytes <= 65520) { core.memzero(matrix, bm_bytes); }
+    // === Build the interference graph ===
+    adj_init(n);
 
     // -O2 builds the graph from liveness (see _lv_build); -O1 keeps the
     // interval-overlap sweep below.
     let is i32 as lv_mode with mut = 0;
-    if (core.al_opt_level >= 2) { lv_mode = 1; _lv_build(func, n, matrix, degree); }
+    if (core.al_opt_level >= 2) { lv_mode = 1; _lv_build(func, n, degree); }
 
     // Sorted sweep: iterate intervals in start-position order for early exit
     // ctx.intervals are already sorted by start after merge_sort
@@ -777,7 +797,7 @@ fn graph_coloring_alloc_v2(func as *d.IRFunction, ctx as *core.AllocCtx) as void
                 if (ib.start > ia_end) { j = iv_count; }
                 else if (ib.start != INT_MAX) {
                     let is i32 as vb = ib.vreg;
-                    bm_set(matrix, n, va, vb);
+                    adj_add_edge(va, vb);
                     let is *i32 as di = cast(*i32, cast(i64, degree) + cast(i64, va) * 4);
                     *di = *di + 1;
                     let is *i32 as dj = cast(*i32, cast(i64, degree) + cast(i64, vb) * 4);
@@ -787,55 +807,6 @@ fn graph_coloring_alloc_v2(func as *d.IRFunction, ctx as *core.AllocCtx) as void
             }
         }
         i = i + 1;
-    }
-
-    // === Build adjacency-list index (neighbor enumeration accelerator) ===
-    // degree[] is now final for the initial graph; sum(degree) = directed-link
-    // count. Skip the index for dense functions (it would cost O(n^2) memory and
-    // wouldn't beat the matrix scan): there callers keep the matrix scan.
-    let is i64 as init_links with mut = 0;
-    i = 0;
-    while (i < n) { let is *i32 as dpp = cast(*i32, cast(i64, degree) + cast(i64, i) * 4); init_links = init_links + cast(i64, *dpp); i = i + 1; }
-    gadj_on = 0;
-    gadj_head = cast(*i32, 0);
-    gadj_nbr = cast(*i32, 0);
-    gadj_nxt = cast(*i32, 0);
-    // Dense guard: cap avg degree at 512 (covers the compiler's hot functions,
-    // whose interference degree runs ~250-470). Above that the lists would cost
-    // more memory than the matrix without a worthwhile iteration win → matrix scan.
-    if (init_links <= cast(i64, n) * 512) {
-        // Pool: initial links (= init_links) + slack for coalesce-added edges.
-        gadj_cap = cast(i32, init_links + init_links) + n * 2 + 64;
-        gadj_head = cast(*i32, d.opt_alloc(cast(i64, n) * 4));
-        gadj_nbr = cast(*i32, d.opt_alloc(cast(i64, gadj_cap) * 4));
-        gadj_nxt = cast(*i32, d.opt_alloc(cast(i64, gadj_cap) * 4));
-        i = 0;
-        while (i < n) { let is *i32 as hp = cast(*i32, cast(i64, gadj_head) + cast(i64, i) * 4); *hp = cast(i32, 0 - 1); i = i + 1; }
-        gadj_top = 0;
-        gadj_on = 1;
-        // Liveness mode recorded its edges as it went.
-        if (lv_mode == 1) {
-            let is i32 as ek with mut = 0;
-            while (ek < _lv_ecnt) { adj_add_edge(_lv_edges[ek], _lv_edges[ek + 1]); ek = ek + 2; }
-        }
-        // Second sweep: same overlap logic, populate the lists.
-        let is i32 as ai with mut = 0;
-        if (lv_mode == 1) { ai = iv_count; }
-        while (ai < iv_count) {
-            let is *core.LiveInterval as aa = gc2_get_iv(ctx.intervals, ai);
-            if (aa.start != INT_MAX) {
-                let is i32 as ava = aa.vreg;
-                let is i32 as aa_end = aa.end_pos;
-                let is i32 as aj with mut = ai + 1;
-                while (aj < iv_count) {
-                    let is *core.LiveInterval as ab = gc2_get_iv(ctx.intervals, aj);
-                    if (ab.start > aa_end) { aj = iv_count; }
-                    else if (ab.start != INT_MAX) { adj_add_edge(ava, ab.vreg); }
-                    aj = aj + 1;
-                }
-            }
-            ai = ai + 1;
-        }
     }
 
     // === Loop depth detection ===
@@ -1041,7 +1012,6 @@ fn graph_coloring_alloc_v2(func as *d.IRFunction, ctx as *core.AllocCtx) as void
     let is i32 as gc_step with mut = 0;
     let is *i32 as wake = cast(*i32, d.opt_alloc(cast(i64, n) * 4));
     core.memzero(cast(*u8, wake), cast(i64, n) * 4);
-    _gc_wake_all = 0;
     while (progress == 1) {
         progress = 0;
         gc_step = gc_step + 1;
@@ -1058,33 +1028,29 @@ fn graph_coloring_alloc_v2(func as *d.IRFunction, ctx as *core.AllocCtx) as void
             let is *i32 as st_v = cast(*i32, cast(i64, status) + cast(i64, v) * 4);
             *st_v = 1;
             // Decrement neighbors
-            let is i32 as nb with mut = 0;
-            let is i32 as sk with mut = cast(i32, 0 - 1);
-            if (gadj_on == 1) { sk = *(cast(*i32, cast(i64, gadj_head) + cast(i64, v) * 4)); if (sk >= 0) { nb = *(cast(*i32, cast(i64, gadj_nbr) + cast(i64, sk) * 4)); } else { nb = n; } }
-            while (nb < n) {
-                if (gadj_on == 1 || (nb != v && bm_test(matrix, n, v, nb) == 1)) {
-                    let is *i32 as st_nb = cast(*i32, cast(i64, status) + cast(i64, nb) * 4);
-                    if (*st_nb == 0) {
-                        let is *i32 as dnb = cast(*i32, cast(i64, degree) + cast(i64, nb) * 4);
-                        *dnb = *dnb - 1;
-                        let is *i32 as cc_nb = cast(*i32, cast(i64, crosses_call) + cast(i64, nb) * 4);
-                        let is i32 as k_nb with mut = _gc_k(func, lv_mode, nb);
-                        if (*cc_nb == 1) { k_nb = 5; }
-                        if (*dnb == k_nb - 1) {
-                            _gc_wake(nb, gc_step, wake);
-                            let is *i32 as mr_nb = cast(*i32, cast(i64, is_mr) + cast(i64, nb) * 4);
-                            if (*mr_nb == 1) {
-                                wl_remove(spill_wl, &spill_cnt, nb);
-                                wl_add(freeze_wl, &freeze_cnt, nb);
-                            } else {
-                                wl_remove(spill_wl, &spill_cnt, nb);
-                                wl_add(simplify_wl, &simplify_cnt, nb);
-                            }
+            let is i32 as sk with mut = gadj_head[v];
+            while (sk >= 0) {
+                let is i32 as nb = adj_nbr(sk);
+                let is *i32 as st_nb = cast(*i32, cast(i64, status) + cast(i64, nb) * 4);
+                if (*st_nb == 0) {
+                    let is *i32 as dnb = cast(*i32, cast(i64, degree) + cast(i64, nb) * 4);
+                    *dnb = *dnb - 1;
+                    let is *i32 as cc_nb = cast(*i32, cast(i64, crosses_call) + cast(i64, nb) * 4);
+                    let is i32 as k_nb with mut = _gc_k(func, lv_mode, nb);
+                    if (*cc_nb == 1) { k_nb = 5; }
+                    if (*dnb == k_nb - 1) {
+                        _gc_wake(nb, gc_step, wake);
+                        let is *i32 as mr_nb = cast(*i32, cast(i64, is_mr) + cast(i64, nb) * 4);
+                        if (*mr_nb == 1) {
+                            wl_remove(spill_wl, &spill_cnt, nb);
+                            wl_add(freeze_wl, &freeze_cnt, nb);
+                        } else {
+                            wl_remove(spill_wl, &spill_cnt, nb);
+                            wl_add(simplify_wl, &simplify_cnt, nb);
                         }
                     }
                 }
-                if (gadj_on == 1) { sk = *(cast(*i32, cast(i64, gadj_nxt) + cast(i64, sk) * 4)); if (sk >= 0) { nb = *(cast(*i32, cast(i64, gadj_nbr) + cast(i64, sk) * 4)); } else { nb = n; } }
-                else { nb = nb + 1; }
+                sk = adj_nxt(sk);
             }
             progress = 1;
         }
@@ -1099,11 +1065,8 @@ fn graph_coloring_alloc_v2(func as *d.IRFunction, ctx as *core.AllocCtx) as void
                 if (mv.status == 0) { mv_try = 1; }
                 else if (mv.status >= MV_WAIT) {
                     let is i32 as since = mv.status - MV_WAIT;
-                    if (_gc_wake_all >= since) { mv_try = 1; }
-                    else {
-                        if (wake[gc2_resolve(alias, mv.src)] >= since) { mv_try = 1; }
-                        if (wake[gc2_resolve(alias, mv.dst)] >= since) { mv_try = 1; }
-                    }
+                    if (wake[gc2_resolve(alias, mv.src)] >= since) { mv_try = 1; }
+                    if (wake[gc2_resolve(alias, mv.dst)] >= since) { mv_try = 1; }
                 }
                 if (mv_try == 1) {
                     let is i32 as a = gc2_resolve(alias, mv.src);
@@ -1111,7 +1074,7 @@ fn graph_coloring_alloc_v2(func as *d.IRFunction, ctx as *core.AllocCtx) as void
                     if (a == b) {
                         mv.status = 1;
                         did_coalesce = 1;
-                    } else if (bm_test(matrix, n, a, b) == 1) {
+                    } else if (_gc_adjacent(a, b) == 1) {
                         mv.status = 3;
                         did_coalesce = 1;
                     } else if (status[a] != 0 || status[b] != 0) {
@@ -1127,38 +1090,19 @@ fn graph_coloring_alloc_v2(func as *d.IRFunction, ctx as *core.AllocCtx) as void
                         did_coalesce = 1;
                     } else {
                         // George criterion: can merge a into b? (AND over a's
-                        // neighbors → order-independent; bm_test(t,b) stays a pair query)
+                        // neighbors → order-independent)
                         let is i32 as ok with mut = 1;
-                        let is i32 as t with mut = 0;   // shared with the transfer/reclassify loops below
-                        if (gadj_on == 1) {
-                            let is i32 as gk with mut = *(cast(*i32, cast(i64, gadj_head) + cast(i64, a) * 4));
-                            while (gk >= 0) {
-                                let is i32 as tt = *(cast(*i32, cast(i64, gadj_nbr) + cast(i64, gk) * 4));
-                                let is *i32 as st_t = cast(*i32, cast(i64, status) + cast(i64, tt) * 4);
-                                if (*st_t == 0 && bm_test(matrix, n, tt, b) == 0) {
-                                    let is *i32 as cc_t = cast(*i32, cast(i64, crosses_call) + cast(i64, tt) * 4);
-                                    let is i32 as k_t with mut = _gc_k(func, lv_mode, tt);
-                                    if (*cc_t == 1) { k_t = 5; }
-                                    let is *i32 as dt = cast(*i32, cast(i64, degree) + cast(i64, tt) * 4);
-                                    if (*dt >= k_t) { ok = 0; }
+                        let is i32 as gk with mut = gadj_head[a];
+                        while (gk >= 0) {
+                            let is i32 as tt = adj_nbr(gk);
+                            gk = adj_nxt(gk);
+                            if (status[tt] == 0) {
+                                let is i32 as k_t with mut = _gc_k(func, lv_mode, tt);
+                                if (crosses_call[tt] == 1) { k_t = 5; }
+                                if (degree[tt] >= k_t) {
+                                    adj_mark(b);
+                                    if (adj_has(tt) == 0) { ok = 0; gk = 0 - 1; }
                                 }
-                                if (ok == 0) { gk = 0 - 1; } else { gk = *(cast(*i32, cast(i64, gadj_nxt) + cast(i64, gk) * 4)); }
-                            }
-                        } else {
-                            while (t < n && ok == 1) {
-                                if (t != a && bm_test(matrix, n, a, t) == 1) {
-                                    let is *i32 as st_t = cast(*i32, cast(i64, status) + cast(i64, t) * 4);
-                                    if (*st_t == 0) {
-                                        if (bm_test(matrix, n, t, b) == 0) {
-                                            let is *i32 as cc_t = cast(*i32, cast(i64, crosses_call) + cast(i64, t) * 4);
-                                            let is i32 as k_t with mut = _gc_k(func, lv_mode, t);
-                                            if (*cc_t == 1) { k_t = 5; }
-                                            let is *i32 as dt = cast(*i32, cast(i64, degree) + cast(i64, t) * 4);
-                                            if (*dt >= k_t) { ok = 0; }
-                                        }
-                                    }
-                                }
-                                t = t + 1;
                             }
                         }
                         if (ok == 1) {
@@ -1179,39 +1123,17 @@ fn graph_coloring_alloc_v2(func as *d.IRFunction, ctx as *core.AllocCtx) as void
                             let is *i32 as mr_a = cast(*i32, cast(i64, is_mr) + cast(i64, a) * 4);
                             let is *i32 as mr_b = cast(*i32, cast(i64, is_mr) + cast(i64, b) * 4);
                             *mr_b = *mr_b | *mr_a;
-                            // Transfer edges. With the adjacency index, walk a's
-                            // neighbours; the full matrix row scan is the fallback
-                            // (and finishes the job if the index overflows midway —
-                            // re-adding an existing edge is a no-op).
-                            let is i32 as tk with mut = cast(i32, 0 - 1);
-                            if (gadj_on == 1) { tk = *(cast(*i32, cast(i64, gadj_head) + cast(i64, a) * 4)); }
-                            while (tk >= 0 && gadj_on == 1) {
-                                let is i32 as tl = *(cast(*i32, cast(i64, gadj_nbr) + cast(i64, tk) * 4));
-                                if (tl != a && tl != b && status[tl] == 0 && bm_test(matrix, n, tl, b) == 0) {
-                                    bm_set(matrix, n, tl, b);
+                            // Transfer edges.
+                            adj_mark(b);
+                            let is i32 as tk with mut = gadj_head[a];
+                            while (tk >= 0) {
+                                let is i32 as tl = adj_nbr(tk);
+                                if (tl != b && status[tl] == 0 && adj_has(tl) == 0) {
                                     adj_add_edge(tl, b);
                                     degree[b] = degree[b] + 1;
                                     degree[tl] = degree[tl] + 1;
                                 }
-                                tk = *(cast(*i32, cast(i64, gadj_nxt) + cast(i64, tk) * 4));
-                            }
-                            t = 0;
-                            if (gadj_on == 1) { t = n; }
-                            while (t < n) {
-                                if (t != a && t != b && bm_test(matrix, n, a, t) == 1) {
-                                    let is *i32 as st_t2 = cast(*i32, cast(i64, status) + cast(i64, t) * 4);
-                                    if (*st_t2 == 0) {
-                                        if (bm_test(matrix, n, t, b) == 0) {
-                                            bm_set(matrix, n, t, b);
-                                            adj_add_edge(t, b);   // mirror the new edge into the index
-                                            let is *i32 as db = cast(*i32, cast(i64, degree) + cast(i64, b) * 4);
-                                            *db = *db + 1;
-                                            let is *i32 as dt2 = cast(*i32, cast(i64, degree) + cast(i64, t) * 4);
-                                            *dt2 = *dt2 + 1;
-                                        }
-                                    }
-                                }
-                                t = t + 1;
+                                tk = adj_nxt(tk);
                             }
                             // Remove a from whatever worklist
                             wl_remove(simplify_wl, &simplify_cnt, a);
@@ -1232,12 +1154,10 @@ fn graph_coloring_alloc_v2(func as *d.IRFunction, ctx as *core.AllocCtx) as void
                                 wl_add(simplify_wl, &simplify_cnt, b);
                             }
                             // Check neighbors of b that may have become low-degree
-                            t = 0;
-                            let is i32 as rk with mut = cast(i32, 0 - 1);
-                            if (gadj_on == 1) { rk = *(cast(*i32, cast(i64, gadj_head) + cast(i64, b) * 4)); if (rk >= 0) { t = *(cast(*i32, cast(i64, gadj_nbr) + cast(i64, rk) * 4)); } else { t = n; } }
-                            while (t < n) {
-                                if (gadj_on == 1 || (t != b && bm_test(matrix, n, b, t) == 1)) {
-                                    let is *i32 as st_t3 = cast(*i32, cast(i64, status) + cast(i64, t) * 4);
+                            let is i32 as rk with mut = gadj_head[b];
+                            while (rk >= 0) {
+                                let is i32 as t = adj_nbr(rk);
+                                let is *i32 as st_t3 = cast(*i32, cast(i64, status) + cast(i64, t) * 4);
                                     if (*st_t3 == 0) {
                                         let is *i32 as dt3 = cast(*i32, cast(i64, degree) + cast(i64, t) * 4);
                                         let is *i32 as cc_t3 = cast(*i32, cast(i64, crosses_call) + cast(i64, t) * 4);
@@ -1254,9 +1174,7 @@ fn graph_coloring_alloc_v2(func as *d.IRFunction, ctx as *core.AllocCtx) as void
                                             }
                                         }
                                     }
-                                }
-                                if (gadj_on == 1) { rk = *(cast(*i32, cast(i64, gadj_nxt) + cast(i64, rk) * 4)); if (rk >= 0) { t = *(cast(*i32, cast(i64, gadj_nbr) + cast(i64, rk) * 4)); } else { t = n; } }
-                                else { t = t + 1; }
+                                rk = adj_nxt(rk);
                             }
                             mv.status = 1;
                             did_coalesce = 1;
@@ -1357,33 +1275,29 @@ fn graph_coloring_alloc_v2(func as *d.IRFunction, ctx as *core.AllocCtx) as void
                     let is *i32 as st_sv = cast(*i32, cast(i64, status) + cast(i64, sv) * 4);
                     *st_sv = 1;
                     // Decrement neighbors
-                    let is i32 as snb with mut = 0;
-                    let is i32 as pk with mut = cast(i32, 0 - 1);
-                    if (gadj_on == 1) { pk = *(cast(*i32, cast(i64, gadj_head) + cast(i64, sv) * 4)); if (pk >= 0) { snb = *(cast(*i32, cast(i64, gadj_nbr) + cast(i64, pk) * 4)); } else { snb = n; } }
-                    while (snb < n) {
-                        if (gadj_on == 1 || (snb != sv && bm_test(matrix, n, sv, snb) == 1)) {
-                            let is *i32 as st_snb = cast(*i32, cast(i64, status) + cast(i64, snb) * 4);
-                            if (*st_snb == 0) {
-                                let is *i32 as dsnb = cast(*i32, cast(i64, degree) + cast(i64, snb) * 4);
-                                *dsnb = *dsnb - 1;
-                                let is *i32 as cc_snb = cast(*i32, cast(i64, crosses_call) + cast(i64, snb) * 4);
-                                let is i32 as k_snb with mut = _gc_k(func, lv_mode, snb);
-                                if (*cc_snb == 1) { k_snb = 5; }
-                                if (*dsnb == k_snb - 1) {
-                                    _gc_wake(snb, gc_step, wake);
-                                    let is *i32 as mr_snb = cast(*i32, cast(i64, is_mr) + cast(i64, snb) * 4);
-                                    if (*mr_snb == 1) {
-                                        wl_remove(spill_wl, &spill_cnt, snb);
-                                        wl_add(freeze_wl, &freeze_cnt, snb);
-                                    } else {
-                                        wl_remove(spill_wl, &spill_cnt, snb);
-                                        wl_add(simplify_wl, &simplify_cnt, snb);
-                                    }
+                    let is i32 as pk with mut = gadj_head[sv];
+                    while (pk >= 0) {
+                        let is i32 as snb = adj_nbr(pk);
+                        let is *i32 as st_snb = cast(*i32, cast(i64, status) + cast(i64, snb) * 4);
+                        if (*st_snb == 0) {
+                            let is *i32 as dsnb = cast(*i32, cast(i64, degree) + cast(i64, snb) * 4);
+                            *dsnb = *dsnb - 1;
+                            let is *i32 as cc_snb = cast(*i32, cast(i64, crosses_call) + cast(i64, snb) * 4);
+                            let is i32 as k_snb with mut = _gc_k(func, lv_mode, snb);
+                            if (*cc_snb == 1) { k_snb = 5; }
+                            if (*dsnb == k_snb - 1) {
+                                _gc_wake(snb, gc_step, wake);
+                                let is *i32 as mr_snb = cast(*i32, cast(i64, is_mr) + cast(i64, snb) * 4);
+                                if (*mr_snb == 1) {
+                                    wl_remove(spill_wl, &spill_cnt, snb);
+                                    wl_add(freeze_wl, &freeze_cnt, snb);
+                                } else {
+                                    wl_remove(spill_wl, &spill_cnt, snb);
+                                    wl_add(simplify_wl, &simplify_cnt, snb);
                                 }
                             }
                         }
-                        if (gadj_on == 1) { pk = *(cast(*i32, cast(i64, gadj_nxt) + cast(i64, pk) * 4)); if (pk >= 0) { snb = *(cast(*i32, cast(i64, gadj_nbr) + cast(i64, pk) * 4)); } else { snb = n; } }
-                        else { snb = snb + 1; }
+                        pk = adj_nxt(pk);
                     }
                     progress = 1;
                 }
@@ -1500,25 +1414,13 @@ fn graph_coloring_alloc_v2(func as *d.IRFunction, ctx as *core.AllocCtx) as void
                 let is i32 as gxi with mut = 2;
                 while (gxi < 8) { if (gxi != gxk) { used_xmm[gxi] = 1; } gxi = gxi + 1; }
             }
-            if (gadj_on == 1) {
-                let is i32 as kk with mut = *(cast(*i32, cast(i64, gadj_head) + cast(i64, v) * 4));
-                while (kk >= 0) {
-                    let is i32 as nb = *(cast(*i32, cast(i64, gadj_nbr) + cast(i64, kk) * 4));
-                    let is i32 as rnb = gc2_resolve(alias, nb);
-                    let is *i32 as cnb = cast(*i32, cast(i64, color) + cast(i64, rnb) * 4);
-                    if (*cnb >= 16 && *cnb <= 31) { used_xmm[*cnb - 16] = 1; }
-                    kk = *(cast(*i32, cast(i64, gadj_nxt) + cast(i64, kk) * 4));
-                }
-            } else {
-                let is i32 as nb with mut = 0;
-                while (nb < n) {
-                    if (nb != v && bm_test(matrix, n, v, nb) == 1) {
-                        let is i32 as rnb = gc2_resolve(alias, nb);
-                        let is *i32 as cnb = cast(*i32, cast(i64, color) + cast(i64, rnb) * 4);
-                        if (*cnb >= 16 && *cnb <= 31) { used_xmm[*cnb - 16] = 1; }
-                    }
-                    nb = nb + 1;
-                }
+            let is i32 as kk with mut = gadj_head[v];
+            while (kk >= 0) {
+                let is i32 as nb = adj_nbr(kk);
+                let is i32 as rnb = gc2_resolve(alias, nb);
+                let is *i32 as cnb = cast(*i32, cast(i64, color) + cast(i64, rnb) * 4);
+                if (*cnb >= 16 && *cnb <= 31) { used_xmm[*cnb - 16] = 1; }
+                kk = adj_nxt(kk);
             }
             // A move partner's xmm, then (-O2) the one of the value it is
             // tied to by a two-operand op, when free: the copy between the
@@ -1549,31 +1451,16 @@ fn graph_coloring_alloc_v2(func as *d.IRFunction, ctx as *core.AllocCtx) as void
             let is i32 as ri with mut = 0;
             while (ri < 10) { used[ri] = 0; ri = ri + 1; }
 
-            if (gadj_on == 1) {
-                let is i32 as kk with mut = *(cast(*i32, cast(i64, gadj_head) + cast(i64, v) * 4));
-                while (kk >= 0) {
-                    let is i32 as nb = *(cast(*i32, cast(i64, gadj_nbr) + cast(i64, kk) * 4));
-                    let is i32 as rnb = gc2_resolve(alias, nb);
-                    let is *i32 as cnb = cast(*i32, cast(i64, color) + cast(i64, rnb) * 4);
-                    if (*cnb >= 0) {
-                        let is i32 as slot = core.reg_to_slot(*cnb);
-                        if (slot >= 0) { used[slot] = 1; }
-                    }
-                    kk = *(cast(*i32, cast(i64, gadj_nxt) + cast(i64, kk) * 4));
+            let is i32 as kk with mut = gadj_head[v];
+            while (kk >= 0) {
+                let is i32 as nb = adj_nbr(kk);
+                let is i32 as rnb = gc2_resolve(alias, nb);
+                let is *i32 as cnb = cast(*i32, cast(i64, color) + cast(i64, rnb) * 4);
+                if (*cnb >= 0) {
+                    let is i32 as slot = core.reg_to_slot(*cnb);
+                    if (slot >= 0) { used[slot] = 1; }
                 }
-            } else {
-                let is i32 as nb with mut = 0;
-                while (nb < n) {
-                    if (nb != v && bm_test(matrix, n, v, nb) == 1) {
-                        let is i32 as rnb = gc2_resolve(alias, nb);
-                        let is *i32 as cnb = cast(*i32, cast(i64, color) + cast(i64, rnb) * 4);
-                        if (*cnb >= 0) {
-                            let is i32 as slot = core.reg_to_slot(*cnb);
-                            if (slot >= 0) { used[slot] = 1; }
-                        }
-                    }
-                    nb = nb + 1;
-                }
+                kk = adj_nxt(kk);
             }
 
             let is *i32 as cc_v = cast(*i32, cast(i64, crosses_call) + cast(i64, v) * 4);
@@ -1728,7 +1615,7 @@ fn graph_coloring_alloc_v2(func as *d.IRFunction, ctx as *core.AllocCtx) as void
                             let is *i32 as loc_vj = cast(*i32, cast(i64, ctx.vreg_to_loc) + cast(i64, vj) * 4);
                             if (*loc_vj == my_loc) {
                                 let is *i32 as vj_p = cast(*i32, cast(i64, v2iv) + cast(i64, vj) * 4);
-                                if (*vj_p >= 0 && bm_test(matrix, n, vi, vj) == 1) {
+                                if (*vj_p >= 0 && _gc_adjacent(vj, vi) == 1) {
                                     let is i32 as sp3 = ctx.next_spill;
                                     ctx.next_spill = ctx.next_spill + 1;
                                     *loc_vj = 0 - sp3;
@@ -1754,7 +1641,6 @@ fn graph_coloring_alloc_v2(func as *d.IRFunction, ctx as *core.AllocCtx) as void
     d.opt_free(cast(*u8, spill_cost));
     d.opt_free(cast(*u8, tie_par));
     d.opt_free(cast(*u8, crosses_call));
-    d.opt_free(matrix);
     d.opt_free(cast(*u8, moves));
     d.opt_free(cast(*u8, simplify_wl));
     d.opt_free(cast(*u8, freeze_wl));
@@ -1771,19 +1657,5 @@ fn graph_coloring_alloc_v2(func as *d.IRFunction, ctx as *core.AllocCtx) as void
     d.opt_free(cast(*u8, mh_par));
     d.opt_free(cast(*u8, nsl));
     d.opt_free(cast(*u8, wake));
-    // Adjacency index (guard on the pointer: overflow can clear gadj_on while the
-    // arrays are still allocated). Null them so the next function starts clean.
-    if (cast(i64, gadj_head) != 0) {
-        d.opt_free(cast(*u8, gadj_head));
-        d.opt_free(cast(*u8, gadj_nbr));
-        d.opt_free(cast(*u8, gadj_nxt));
-        gadj_head = cast(*i32, 0);
-        gadj_nbr = cast(*i32, 0);
-        gadj_nxt = cast(*i32, 0);
-    }
-    gadj_on = 0;
-    if (cast(i64, _lv_edges) != 0) { d.opt_free(cast(*u8, _lv_edges)); }
-    _lv_edges = cast(*i32, 0);
-    _lv_ecap = 0;
-    _lv_ecnt = 0;
+    adj_free();
 }
