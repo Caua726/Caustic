@@ -17,6 +17,7 @@
 //   let is term.Term as t = term.init(fb.base, fb.fd, fb.width, fb.height, fb.pitch, fb.bpp);
 //   term.puts(&t, "hello\n", 6);  term.flush(&t);
 use "../os/causticos.cst" as cos;
+use "../mem/core.cst" as mem;
 use "font.cst" as font;
 use "../unicode/cpwidth.cst" as cpw;
 use "../unicode/compose.cst" as uc;
@@ -130,6 +131,11 @@ struct Term {
     //    marks the whole text area, as it always did.
     scroll_hint as i64;
     scroll_pend as i64;
+    // -- appended (all i64): pixel rows out of place while puts runs. Text row
+    //    r is drawn at row (r + px_off) mod rows; a scroll turns px_off and
+    //    clears one row, and the end of puts moves the picture once (_settle).
+    px_defer as i64;      // 1 = inside puts
+    px_off   as i64;
 }
 
 // A lazy grid commits this much more each time the ring reaches its end.
@@ -214,10 +220,56 @@ fn take_dirty(t as *Term, out as *i64) as i64 {
     return 1;
 }
 
+// The line of the buffer that holds picture line y (px_off).
+fn _liney(t as *Term, y as i64) as i64 {
+    if (t.px_off == 0 || y < PAD_Y) { return y; }
+    let is i64 as span = t.rows * GLYPH_H;
+    if (y >= PAD_Y + span) { return y; }
+    let is i64 as m = y + t.px_off * GLYPH_H;
+    if (m >= PAD_Y + span) { return m - span; }
+    return m;
+}
+
+let is [512]i64 as _px_tmp;
+
+// _settle — every text row back in its own place: one pass over the text area,
+// a strip of up to 4 KiB of each line at a time, following the cycles of a rotation.
+fn _settle(t as *Term) as void {
+    let is i64 as k = t.px_off * GLYPH_H;
+    if (k == 0) { return; }
+    t.px_off = 0;
+    let is i64 as n = t.rows * GLYPH_H;
+    let is i64 as a with mut = n;                // gcd(n, k): how many cycles
+    let is i64 as b with mut = k;
+    while (b != 0) { let is i64 as q = a % b; a = b; b = q; }
+    let is i64 as top = cast(i64, t.base) + PAD_Y * t.pitch;
+    let is i64 as x with mut = 0;
+    while (x < t.pitch) {
+        let is i64 as len with mut = t.pitch - x;
+        if (len > 4096) { len = 4096; }
+        let is i64 as s with mut = 0;
+        while (s < a) {
+            mem.memcpy(cast(*u8, &_px_tmp[0]), cast(*u8, top + s * t.pitch + x), len);
+            let is i64 as d with mut = s;
+            let is i64 as f with mut = s + k;
+            if (f >= n) { f = f - n; }
+            while (f != s) {
+                mem.memcpy(cast(*u8, top + d * t.pitch + x), cast(*u8, top + f * t.pitch + x), len);
+                d = f;
+                f = f + k;
+                if (f >= n) { f = f - n; }
+            }
+            mem.memcpy(cast(*u8, top + d * t.pitch + x), cast(*u8, &_px_tmp[0]), len);
+            s = s + 1;
+        }
+        x = x + len;
+    }
+}
+
 fn _putpix(t as *Term, x as i64, y as i64, color as u32) as void {
     if (t.present_mode == 2) { return; }   // TEXT mode: no pixel backbuffer to write
     if (x < 0 || y < 0 || x >= t.width || y >= t.height) { return; }
-    let is *u32 as p = cast(*u32, cast(i64, t.base) + y * t.pitch + x * t.bpp);
+    let is *u32 as p = cast(*u32, cast(i64, t.base) + _liney(t, y) * t.pitch + x * t.bpp);
     p[0] = color;
 }
 
@@ -238,11 +290,13 @@ fn _glyph_c(t as *Term, ch as i64, px as i64, py as i64, fgc as u32, bgc as u32)
     let is *u8 as g = font.glyph(cp);
     if (px >= 0 && py >= 0 && px + GLYPH_W <= t.width && py + GLYPH_H <= t.height && t.bpp == 4) {
         // The whole cell is on screen: write each row straight, as _putpix
-        // would pixel by pixel.
+        // would pixel by pixel. A cell is inside one text row, so its lines
+        // stay together wherever the row is.
+        let is i64 as ly = _liney(t, py);
         let is i64 as y with mut = 0;
         while (y < GLYPH_H) {
             let is i64 as bits = cast(i64, g[y]);
-            let is *u32 as d = cast(*u32, cast(i64, t.base) + (py + y) * t.pitch + px * 4);
+            let is *u32 as d = cast(*u32, cast(i64, t.base) + (ly + y) * t.pitch + px * 4);
             let is i64 as x with mut = 0;
             while (x < GLYPH_W) {
                 if ((bits & (128 >> x)) != 0) { d[x] = fgc; } else { d[x] = bgc; }
@@ -418,7 +472,15 @@ fn scroll_view(t as *Term, delta as i64) as void {
 // the caller's own buffer and outside its visible rect, harmless). The grid,
 // when attached, shifts in lockstep so a later resize() re-renders the truth.
 fn _scroll(t as *Term) as void {
-    if (t.present_mode != 2) {              // TEXT mode keeps NO pixel backbuffer:
+    if (t.present_mode != 2 && t.px_defer == 1) {
+        // Inside puts: the row leaving the top becomes the new bottom row.
+        let is i64 as rowb = t.pitch * GLYPH_H;
+        let is *u32 as np = cast(*u32, cast(i64, t.base) + PAD_Y * t.pitch + t.px_off * rowb);
+        let is i64 as j0 with mut = 0;
+        while (j0 < rowb / 4) { np[j0] = t.bg; j0 = j0 + 1; }
+        t.px_off = t.px_off + 1;
+        if (t.px_off >= t.rows) { t.px_off = 0; }
+    } else if (t.present_mode != 2) {              // TEXT mode keeps NO pixel backbuffer:
         // scroll the pixels; the grid (below) carries the scroll on its own.
         let is i64 as top = cast(i64, t.base) + PAD_Y * t.pitch;   // top of text area
         let is i64 as rowbytes = t.pitch * GLYPH_H;
@@ -508,6 +570,7 @@ fn init(base as *u8, fd as i64, width as i64, height as i64, pitch as i64, bpp a
     t.last_cp = 0; t.last_x = 0; t.last_y = 0; t.last_fg = 0; t.last_bg = 0;
     t.wraps = 0; t.wraps_n = 0; t.scrolled = 0;
     t.scroll_hint = 0; t.scroll_pend = 0;
+    t.px_defer = 0; t.px_off = 0;
     t.def_fg = cast(i64, t.fg); t.def_bg = cast(i64, t.bg);
     // clear the whole backbuffer to bg
     let is *u32 as p = cast(*u32, cast(i64, base));
@@ -543,6 +606,7 @@ fn init_buffer(base as *u8, width as i64, height as i64, pitch as i64, bpp as i6
     t.last_cp = 0; t.last_x = 0; t.last_y = 0; t.last_fg = 0; t.last_bg = 0;
     t.wraps = 0; t.wraps_n = 0; t.scrolled = 0;
     t.scroll_hint = 0; t.scroll_pend = 0;
+    t.px_defer = 0; t.px_off = 0;
     t.def_fg = cast(i64, t.fg); t.def_bg = cast(i64, t.bg);
     _fill_bg(&t, width, height);
     _mark(&t, 0, 0, width, height);
@@ -582,6 +646,7 @@ fn init_text(width as i64, height as i64) as Term {
     t.last_cp = 0; t.last_x = 0; t.last_y = 0; t.last_fg = 0; t.last_bg = 0;
     t.wraps = 0; t.wraps_n = 0; t.scrolled = 0;
     t.scroll_hint = 0; t.scroll_pend = 0;
+    t.px_defer = 0; t.px_off = 0;
     t.def_fg = cast(i64, t.fg); t.def_bg = cast(i64, t.bg);
     _mark(&t, 0, 0, width, height);
     return t;
@@ -592,6 +657,7 @@ fn init_text(width as i64, height as i64) as Term {
 // beyond a clean row — staying inside w keeps the write pattern obvious).
 fn _fill_bg(t as *Term, w as i64, h as i64) as void {
     if (t.present_mode == 2) { return; }   // TEXT mode: no pixel backbuffer
+    _settle(t);
     let is i64 as y with mut = 0;
     while (y < h) {
         let is *u32 as p = cast(*u32, cast(i64, t.base) + y * t.pitch);
@@ -1294,7 +1360,14 @@ fn _put_tail(t as *Term, col as i64, row as i64) as void {
 
 fn puts(t as *Term, s as *u8, n as i64) as void {
     let is i64 as i with mut = 0;
+    if (t.present_mode == 2) {
+        while (i < n) { putc(t, cast(i64, s[i])); i = i + 1; }
+        return;
+    }
+    t.px_defer = 1;
     while (i < n) { putc(t, cast(i64, s[i])); i = i + 1; }
+    t.px_defer = 0;
+    _settle(t);
 }
 
 // flush — paint the cursor, then (fullscreen mode) publish to the scanout
@@ -1304,6 +1377,7 @@ fn puts(t as *Term, s as *u8, n as i64) as void {
 // mode (init_buffer) presenting is the holder's job: it drains take_dirty()
 // and routes the rect to its compositor instead.
 fn flush(t as *Term) as void {
+    _settle(t);                                  // a form feed flushes inside puts
     if (t.cur_vis != 0) { _cursor(t, 1); }       // a TUI hides it via CSI ?25l
     if (t.present_mode == 1) {
         let is [4]i64 as d;
