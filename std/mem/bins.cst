@@ -5,8 +5,9 @@
 // - 16 default size classes: 8,16,24,32,48,64,96,128,192,256,384,512,768,1024,2048,4096
 // - Lookup table for O(1) bin selection
 // - 8-byte header per block (bin index, slot index, slab index) for O(1) free
-// - Bitmap per slab for O(1) double-free detection
-// - Freelist per slab (LIFO pop/push)
+// - O(1) double-free detection: the mark (a bitmap per slab for narrow classes)
+// - Freed slots on one list per bin (LIFO), the header marked; a class under 16
+//   bytes with its header, too narrow for that, keeps a freelist per slab
 // - Multiple slabs per bin (auto-growth); the slabs with a free slot are kept
 //   on a list of their own, so alloc never walks the full ones, and each bin
 //   has a table of its slabs, so free finds the owner from the header
@@ -26,6 +27,7 @@ let is i64 as BIG_INDEX with imut = 255;
 fn _round_up(n as i64, to as i64) as i64 { return ((n + to - 1) / to) * to; }
 let is i64 as NUM_DEFAULT_BINS with imut = 20;
 let is i64 as LOOKUP_SIZE with imut = 8193;
+let is i64 as CACHED with imut = 0 - 9223372036854775807 - 1;   // the header's top bit
 
 // --- Structs ---
 
@@ -56,6 +58,9 @@ struct Bin {
     slabs as *u8;         // *Slab per slab index (the header's bytes 4-7)
     slab_count as i64;
     slab_cap as i64;
+    cache as i64;         // freed slots kept whole, newest first: the header stays
+                          // with CACHED set, the link is in the second word
+    cached as i64;        // how many; they count as free
 }
 
 struct Bins {
@@ -253,6 +258,8 @@ fn _setup_default(b as *Bins) as void {
         bin.slabs = cast(*u8, 0);
         bin.slab_count = 0;
         bin.slab_cap = 0;
+        bin.cache = 0;
+        bin.cached = 0;
         i = i + 1;
     }
 }
@@ -370,6 +377,8 @@ fn bins_custom(page_size as i64, sizes as *i64, count as i64) as Bins {
         bin.slabs = cast(*u8, 0);
         bin.slab_count = 0;
         bin.slab_cap = 0;
+        bin.cache = 0;
+        bin.cached = 0;
         i = i + 1;
     }
 
@@ -426,6 +435,14 @@ fn _bins_alloc_inner(b as *Bins, size as i64) as *u8 {
     }
 
     let is *Bin as bin = _bin_at(b, idx);
+    let is i64 as hot = bin.cache;
+    if (hot != 0) {
+        let is *i64 as hp = cast(*i64, hot);
+        bin.cache = hp[1];
+        bin.cached = bin.cached - 1;
+        hp[0] = hp[0] & 9223372036854775807;
+        return cast(*u8, hot + HEADER_SIZE);
+    }
 
     // A slab with a free slot, or a new one.
     let is *Slab as slab with mut = cast(*Slab, bin.free_head);
@@ -440,17 +457,16 @@ fn _bins_alloc_inner(b as *Bins, size as i64) as *u8 {
         bin.free_head = cast(*u8, slab);
     }
 
-    // A freed slot first (its link is in the first word, its index in the
-    // second when the slot is wide enough); otherwise the next never-used
-    // slot, which the slab did not have to link at creation.
+    // A freed slot first (narrow classes only, see _bins_free_inner; its link is in
+    // the first word); otherwise the next never-used slot, which the slab did not
+    // have to link at creation.
     let is *u8 as slot with mut = cast(*u8, 0);
     let is i64 as si with mut = 0;
     if (cast(i64, slab.freelist) != 0) {
         slot = slab.freelist;
         let is *i64 as fp = cast(*i64, slot);
         slab.freelist = cast(*u8, fp[0]);
-        if (bin.alloc_size >= 16) { si = fp[1]; }
-        else { si = (cast(i64, slot) - cast(i64, slab.region)) / bin.alloc_size; }
+        si = (cast(i64, slot) - cast(i64, slab.region)) / bin.alloc_size;
     } else {
         si = slab.cursor;
         slot = cast(*u8, cast(i64, slab.region) + si * bin.alloc_size);
@@ -514,6 +530,19 @@ fn _bins_free_inner(b as *Bins, ptr as *u8) as void {
     let is *Slab as slab = cast(*Slab, *cast(*i64, cast(i64, bin.slabs) + slab_idx * 8));
     let is i64 as start = cast(i64, slab.region);
     if (cast(i64, slot) < start || cast(i64, slot) >= start + slab.region_size) { return; }
+    // Freed whole: the newest goes out first. The header keeps where the slot is,
+    // with CACHED set, which makes its slab index one no bin has: a second free stops
+    // at the test above. (With the link in the header instead, a second free of the
+    // oldest one read as slot 0 of slab 0, and freed that.) A header that does not
+    // name this very slot was not written by an alloc.
+    if (bin.alloc_size >= 16) {
+        if (si * bin.alloc_size != cast(i64, slot) - start) { return; }
+        np[0] = h | CACHED;
+        np[1] = bin.cache;
+        bin.cache = cast(i64, slot);
+        bin.cached = bin.cached + 1;
+        return;
+    }
     // Double-free detection — O(1) bit test
     let is *u8 as bm = cast(*u8, cast(i64, slab.bitmap) + (si >> 3));
     let is i64 as bits = cast(i64, *bm);
@@ -521,11 +550,8 @@ fn _bins_free_inner(b as *Bins, ptr as *u8) as void {
     if ((bits & bit) != 0) { return; }
     *bm = cast(u8, bits | bit);
     slab.used_slots = slab.used_slots - 1;
-    // Push onto freelist; the freed slot keeps the next link in its first
-    // word, and the slot index recovered from the header above goes in the
-    // second when the slot is wide enough.
+    // Push onto freelist; the freed slot keeps the next link in its first word.
     np[0] = cast(i64, slab.freelist);
-    if (bin.alloc_size >= 16) { np[1] = si; }
     slab.freelist = slot;
     if (slab.in_free == 0) {
         slab.free_next = bin.free_head;
@@ -551,6 +577,8 @@ fn bins_destroy(b as *Bins) as void {
         bin.slabs = cast(*u8, 0);
         bin.slab_count = 0;
         bin.slab_cap = 0;
+        bin.cache = 0;
+        bin.cached = 0;
         i = i + 1;
     }
     // The default heaps share one immutable table; only a private one is freed.
@@ -588,6 +616,7 @@ fn bins_used(b as *Bins) as i64 {
             total = total + bin.alloc_size * slab.used_slots;
             slab = cast(*Slab, slab.next);
         }
+        total = total - bin.alloc_size * bin.cached;
         i = i + 1;
     }
     return total;
@@ -627,7 +656,7 @@ fn bins_stats(b as *Bins) as void {
     while (i < b.bin_count) {
         let is *Bin as bin = _bin_at(b, i);
         let is *Slab as slab with mut = cast(*Slab, bin.slab_head);
-        let is i64 as tu with mut = 0;
+        let is i64 as tu with mut = 0 - bin.cached;
         let is i64 as tc with mut = 0;
         let is i64 as sc with mut = 0;
         while (cast(i64, slab) != 0) {
