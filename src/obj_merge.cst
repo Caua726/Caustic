@@ -1,0 +1,462 @@
+// obj_merge.cst — several ELF64 relocatable objects of one program as one.
+//
+// `-c -o` emits an object per module, as the executable build does, and puts them
+// together here: an assembly of the whole program at once costs twice the memory.
+// Reads only what the assembler writes (output/elf.cst).
+//
+// The root module's names carry its prefix while the modules are emitted apart;
+// in the object of a `-c` they do not, so `<root_prefix>_x` becomes `x`.
+
+use "../std/mem.cst" as mem;
+use "../std/io.cst" as io;
+use "ir/opt_mem.cst" as om;
+
+let is i32 as MAX_SECS with imut = 160;
+
+struct Out {
+    data as *u8;
+    len as i64;
+    cap as i64;
+}
+
+struct Sec {
+    name as *u8;
+    nlen as i32;
+    stype as i32;
+    flags as i64;
+    align as i64;
+    body as Out;          // NOBITS: only len
+    rela as Out;
+    index as i32;         // in the output
+    rindex as i32;
+}
+
+struct Sym {
+    name as *u8;
+    nlen as i32;
+    info as i32;
+    sec as i32;           // into _secs, -1 = undefined
+    value as i64;
+    next as i32;          // hash chain (globals)
+    out as i32;           // index in the output's table
+}
+
+let is [160]Sec as _secs with mut;
+let is i32 as _nsecs with mut = 0;
+let is *Sym as _syms with mut;
+let is i32 as _nsyms with mut = 0;
+let is i32 as _csyms with mut = 0;
+let is *i32 as _hash with mut;
+let is i32 as HASH_SIZE with imut = 65536;
+
+fn _put(o as *Out, p as *u8, n as i64) as void {
+    if (o.len + n > o.cap) {
+        let is i64 as nc with mut = o.cap * 2;
+        if (nc < 4096) { nc = 4096; }
+        while (nc < o.len + n) { nc = nc * 2; }
+        let is *u8 as nd = om.opt_alloc(nc);
+        if (o.cap > 0) { mem.memcpy(nd, o.data, o.len); om.opt_free(o.data); }
+        o.data = nd;
+        o.cap = nc;
+    }
+    if (n <= 0) { return; }
+    if (cast(i64, p) == 0) { mem.memset(cast(*u8, cast(i64, o.data) + o.len), 0, n); }
+    else { mem.memcpy(cast(*u8, cast(i64, o.data) + o.len), p, n); }
+    o.len = o.len + n;
+}
+fn _put16(o as *Out, v as i64) as void { let is u16 as x with mut = cast(u16, v); _put(o, cast(*u8, &x), 2); }
+fn _put32(o as *Out, v as i64) as void { let is u32 as x with mut = cast(u32, v); _put(o, cast(*u8, &x), 4); }
+fn _put64(o as *Out, v as i64) as void { let is i64 as x with mut = v; _put(o, cast(*u8, &x), 8); }
+fn _pad(o as *Out, al as i64) as void { if (o.len % al != 0) { _put(o, cast(*u8, 0), al - o.len % al); } }
+
+fn _u16(p as i64) as i64 { return cast(i64, *cast(*u16, p)); }
+fn _u32(p as i64) as i64 { return cast(i64, *cast(*u32, p)); }
+fn _i64(p as i64) as i64 { return *cast(*i64, p); }
+fn _clen(p as *u8) as i32 { let is i32 as n with mut = 0; while (p[n] != cast(u8, 0)) { n = n + 1; } return n; }
+fn _eq(a as *u8, an as i32, b as *u8, bn as i32) as i32 {
+    if (an != bn) { return 0; }
+    let is i32 as i with mut = 0;
+    while (i < an) { if (a[i] != b[i]) { return 0; } i = i + 1; }
+    return 1;
+}
+fn _is(s as *Sec, lit as *u8) as i32 { return _eq(s.name, s.nlen, lit, _clen(lit)); }
+
+fn _dup(p as *u8, n as i32) as *u8 {
+    let is *u8 as r = om.opt_alloc(cast(i64, n) + 1);
+    mem.memcpy(r, p, cast(i64, n));
+    r[n] = cast(u8, 0);
+    return r;
+}
+
+// How many bytes of a name to leave out.
+fn _strip(n as *u8, nl as i32, pre as *u8, pl as i32) as i32 {
+    if (nl <= pl + 1 || n[pl] != cast(u8, 95) || _eq(n, pl, pre, pl) == 0) { return 0; }
+    return pl + 1;
+}
+
+fn _sec_of(name as *u8, nlen as i32, stype as i32, flags as i64) as i32 {
+    let is i32 as i with mut = 0;
+    while (i < _nsecs) {
+        if (_eq(_secs[i].name, _secs[i].nlen, name, nlen) == 1) { return i; }
+        i = i + 1;
+    }
+    if (_nsecs >= MAX_SECS) { return 0 - 1; }
+    let is *Sec as s = &_secs[_nsecs];
+    mem.memset(cast(*u8, s), 0, sizeof(Sec));
+    s.name = _dup(name, nlen);
+    s.nlen = nlen;
+    s.stype = stype;
+    s.flags = flags;
+    s.align = 1;
+    _nsecs = _nsecs + 1;
+    return _nsecs - 1;
+}
+
+fn _sym_new(name as *u8, nlen as i32, info as i32, sec as i32, value as i64) as i32 {
+    if (_nsyms >= _csyms) {
+        let is i32 as nc with mut = _csyms * 2;
+        if (nc < 1024) { nc = 1024; }
+        let is *Sym as nd = cast(*Sym, om.opt_alloc(cast(i64, nc) * sizeof(Sym)));
+        if (_csyms > 0) {
+            mem.memcpy(cast(*u8, nd), cast(*u8, _syms), cast(i64, _nsyms) * sizeof(Sym));
+            om.opt_free(cast(*u8, _syms));
+        }
+        _syms = nd;
+        _csyms = nc;
+    }
+    let is *Sym as s = &_syms[_nsyms];
+    s.name = _dup(name, nlen);
+    s.nlen = nlen; s.info = info; s.sec = sec; s.value = value; s.next = 0 - 1; s.out = 0;
+    _nsyms = _nsyms + 1;
+    return _nsyms - 1;
+}
+
+fn _hash_of(name as *u8, nlen as i32) as i32 {
+    let is i64 as h with mut = 5381;
+    let is i32 as i with mut = 0;
+    while (i < nlen) { h = (h * 33 + cast(i64, name[i])) & 1152921504606846975; i = i + 1; }
+    return cast(i32, h % cast(i64, HASH_SIZE));
+}
+
+// The global of that name; a definition takes the place of a reference, a strong
+// one of a weak one. -1: two strong definitions.
+fn _global(name as *u8, nlen as i32, info as i32, sec as i32, value as i64) as i32 {
+    let is i32 as h = _hash_of(name, nlen);
+    let is i32 as i with mut = _hash[h];
+    while (i >= 0) {
+        let is *Sym as s = &_syms[i];
+        if (_eq(s.name, s.nlen, name, nlen) == 1) {
+            if (sec >= 0) {
+                if (s.sec >= 0 && (s.info >> 4) == 1 && (info >> 4) == 1) {
+                    io.write_str(io.STDERR, "Error: symbol defined twice: ");
+                    io.write_bytes(io.STDERR, name, cast(i64, nlen));
+                    io.write_str(io.STDERR, "\n");
+                    return 0 - 1;
+                }
+                if (s.sec < 0 || (s.info >> 4) == 2) { s.info = info; s.sec = sec; s.value = value; }
+            }
+            return i;
+        }
+        i = s.next;
+    }
+    let is i32 as n = _sym_new(name, nlen, info, sec, value);
+    _syms[n].next = _hash[h];
+    _hash[h] = n;
+    return n;
+}
+
+fn _bad(path as *u8) as i32 {
+    io.write_str(io.STDERR, "internal error: cannot merge object ");
+    io.write_str(io.STDERR, path);
+    io.write_str(io.STDERR, "\n");
+    return 1;
+}
+
+// A .cstcfi: u32 count, then per record u32 name length, name, u32 length, opcodes.
+// The names are the symbols', so they change as those do.
+fn _cfi(o as *Out, p as i64, pre as *u8, pl as i32) as void {
+    if (o.len == 0) { _put32(o, 0); }
+    let is i64 as n = _u32(p);
+    let is i64 as q with mut = p + 4;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is i32 as nl = cast(i32, _u32(q));
+        let is *u8 as nm = cast(*u8, q + 4);
+        let is i32 as cut = _strip(nm, nl, pre, pl);
+        _put32(o, cast(i64, nl - cut));
+        _put(o, cast(*u8, cast(i64, nm) + cast(i64, cut)), cast(i64, nl - cut));
+        q = q + 4 + cast(i64, nl);
+        let is i64 as dl = _u32(q);
+        _put(o, cast(*u8, q), 4 + dl);
+        q = q + 4 + dl;
+        i = i + 1;
+    }
+    *cast(*u32, o.data) = cast(u32, _u32(cast(i64, o.data)) + n);
+}
+
+fn _add(path as *u8, pre as *u8, pl as i32) as i32 {
+    let is i64 as fd = io._open_read(path);
+    if (fd < 0) { return _bad(path); }
+    let is i64 as size = io._lseek(fd, 0, io._SEEK_END);
+    io._lseek(fd, 0, io._SEEK_SET);
+    if (size < 64) { io._close_fd(fd); return _bad(path); }
+    let is *u8 as img = om.opt_alloc(size);
+    let is i64 as got = io.read_exact(fd, img, size);
+    io._close_fd(fd);
+    let is i64 as b = cast(i64, img);
+    if (got != size || _u32(b) != 1179403647) { return _bad(path); }
+    let is i64 as sh = b + _i64(b + 40);
+    let is i32 as ns = cast(i32, _u16(b + 60));
+    let is i64 as shstr = b + _i64(sh + _u16(b + 62) * 64 + 24);
+    if (ns > 512) { return _bad(path); }
+    let is [512]i32 as smap;
+    let is [512]i64 as base;
+
+    let is i64 as symp with mut = 0;
+    let is i64 as symn with mut = 0;
+    let is i64 as strp with mut = 0;
+    let is i32 as i with mut = 0;
+    while (i < ns) {
+        let is i64 as h = sh + cast(i64, i) * 64;
+        let is i32 as ty = cast(i32, _u32(h + 4));
+        let is *u8 as nm = cast(*u8, shstr + _u32(h));
+        smap[i] = 0 - 1;
+        base[i] = 0;
+        if (ty == 1 || ty == 8) {
+            let is i32 as si = _sec_of(nm, _clen(nm), ty, _i64(h + 8));
+            if (si < 0) { return _bad(path); }
+            let is *Sec as s = &_secs[si];
+            smap[i] = si;
+            let is i64 as p = b + _i64(h + 24);
+            let is i64 as n = _i64(h + 32);
+            if (n > 0) {
+                // Code keeps its place in a 64-byte line; the data of a section the
+                // program names is an array to walk, with nothing between the pieces.
+                let is i64 as al with mut = 1;
+                if (_is(s, ".text") == 1 || _is(s, ".bss") == 1) { al = 64; }
+                else if (_is(s, ".data") == 1 || _is(s, ".rodata") == 1 || (s.flags & 4) != 0) { al = 16; }
+                if (al > s.align) { s.align = al; }
+                if (_is(s, ".cstcfi") == 1) {
+                    _cfi(&s.body, p, pre, pl);
+                } else if (ty == 8) {
+                    if (s.body.len % al != 0) { s.body.len = s.body.len + al - s.body.len % al; }
+                    base[i] = s.body.len;
+                    s.body.len = s.body.len + n;
+                } else {
+                    _pad(&s.body, al);
+                    base[i] = s.body.len;
+                    _put(&s.body, cast(*u8, p), n);
+                }
+            }
+        }
+        if (ty == 2) {
+            symp = b + _i64(h + 24);
+            symn = _i64(h + 32) / 24;
+            strp = b + _i64(sh + _u32(h + 40) * 64 + 24);
+        }
+        i = i + 1;
+    }
+
+    let is *i32 as map = cast(*i32, om.opt_alloc(symn * 4 + 8));
+    let is *i64 as off = cast(*i64, om.opt_alloc(symn * 8 + 8));     // a section symbol's addend
+    let is i64 as k with mut = 0;
+    while (k < symn) {
+        let is i64 as e = symp + k * 24;
+        let is i32 as info = cast(i32, *cast(*u8, e + 4));
+        let is i32 as shn = cast(i32, _u16(e + 6));
+        map[k] = 0 - 1;
+        off[k] = 0;
+        let is i32 as sec with mut = 0 - 1;
+        let is i64 as val with mut = _i64(e + 8);
+        if (shn > 0 && shn < ns) { sec = smap[shn]; val = val + base[shn]; }
+        if (k > 0 && (info & 15) == 3) {
+            if (sec >= 0) { map[k] = cast(i32, 0 - 2 - sec); off[k] = base[shn]; }
+        } else if (k > 0) {
+            let is *u8 as nm with mut = cast(*u8, strp + _u32(e));
+            let is i32 as nl with mut = _clen(nm);
+            let is i32 as cut = _strip(nm, nl, pre, pl);
+            nm = cast(*u8, cast(i64, nm) + cast(i64, cut));
+            nl = nl - cut;
+            if ((info >> 4) == 0 && sec >= 0) { map[k] = _sym_new(nm, nl, info, sec, val); }
+            else {
+                let is i32 as gi with mut = info;
+                if ((gi >> 4) == 0) { gi = 16; }      // a reference never made global
+                map[k] = _global(nm, nl, gi, sec, val);
+                if (map[k] < 0) { return 1; }
+            }
+        }
+        k = k + 1;
+    }
+
+    i = 0;
+    while (i < ns) {
+        let is i64 as h = sh + cast(i64, i) * 64;
+        if (_u32(h + 4) == 4) {
+            let is i32 as ti = cast(i32, _u32(h + 44));
+            if (ti >= ns || smap[ti] < 0) { return _bad(path); }
+            let is *Sec as s = &_secs[smap[ti]];
+            let is i64 as r with mut = b + _i64(h + 24);
+            let is i64 as rend = r + _i64(h + 32);
+            while (r < rend) {
+                let is i64 as si = _u32(r + 12);
+                if (si >= symn) { return _bad(path); }
+                _put64(&s.rela, _i64(r) + base[ti]);
+                _put32(&s.rela, _u32(r + 8));
+                _put32(&s.rela, cast(i64, map[si]) & 4294967295);
+                _put64(&s.rela, _i64(r + 16) + off[si]);
+                r = r + 24;
+            }
+        }
+        i = i + 1;
+    }
+    om.opt_free(cast(*u8, map));
+    om.opt_free(cast(*u8, off));
+    om.opt_free(img);
+    return 0;
+}
+
+fn _sym_out(st as *Out, str as *Out, s as *Sym) as void {
+    _put32(st, str.len);
+    _put(str, s.name, cast(i64, s.nlen) + 1);
+    let is i64 as shn with mut = 0;
+    if (s.sec >= 0) { shn = cast(i64, _secs[s.sec].index); }
+    _put16(st, cast(i64, s.info));          // st_info, st_other = 0
+    _put16(st, shn);
+    _put64(st, s.value);
+    _put64(st, 0);
+}
+
+fn _shdr(o as *Out, name as i64, ty as i64, flags as i64, off as i64, size as i64,
+         link as i64, info as i64, al as i64, es as i64) as void {
+    _put32(o, name); _put32(o, ty); _put64(o, flags); _put64(o, 0); _put64(o, off);
+    _put64(o, size); _put32(o, link); _put32(o, info); _put64(o, al); _put64(o, es);
+}
+
+fn _write(out as *u8) as i32 {
+    let is i32 as i with mut = 0;
+    while (i < _nsecs) { _secs[i].index = i + 1; i = i + 1; }
+    let is i32 as isym = _nsecs + 1;
+
+    // A name one module leaves undefined and another's inline asm has as a plain
+    // label: in one assembly they were the same symbol.
+    i = 0;
+    while (i < _nsyms) {
+        let is *Sym as s = &_syms[i];
+        if ((s.info >> 4) == 0 && s.nlen > 0 && s.name[0] != cast(u8, 46)) {
+            let is i32 as g with mut = _hash[_hash_of(s.name, s.nlen)];
+            while (g >= 0) {
+                let is *Sym as t = &_syms[g];
+                if (t.sec < 0 && _eq(t.name, t.nlen, s.name, s.nlen) == 1) { t.sec = s.sec; t.value = s.value; t.info = 16 + (s.info & 15); }
+                g = t.next;
+            }
+        }
+        i = i + 1;
+    }
+
+    let is Out as st with mut; let is Out as str with mut; let is Out as shs with mut; let is Out as o with mut; let is Out as sh with mut;
+    mem.memset(cast(*u8, &st), 0, sizeof(Out)); mem.memset(cast(*u8, &str), 0, sizeof(Out)); mem.memset(cast(*u8, &shs), 0, sizeof(Out));
+    mem.memset(cast(*u8, &o), 0, sizeof(Out)); mem.memset(cast(*u8, &sh), 0, sizeof(Out));
+    _put(&st, cast(*u8, 0), 24);
+    _put(&str, cast(*u8, 0), 1);
+    _put(&shs, cast(*u8, 0), 1);
+    i = 0;
+    while (i < _nsecs) { _put32(&st, 0); _put16(&st, 3); _put16(&st, cast(i64, i) + 1); _put64(&st, 0); _put64(&st, 0); i = i + 1; }
+    let is i32 as n with mut = _nsecs + 1;
+    i = 0;
+    while (i < _nsyms) { if ((_syms[i].info >> 4) == 0) { _syms[i].out = n; n = n + 1; _sym_out(&st, &str, &_syms[i]); } i = i + 1; }
+    let is i32 as nloc = n;
+    i = 0;
+    while (i < _nsyms) { if ((_syms[i].info >> 4) != 0) { _syms[i].out = n; n = n + 1; _sym_out(&st, &str, &_syms[i]); } i = i + 1; }
+
+    _put(&o, cast(*u8, 0), 64);
+    _shdr(&sh, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    i = 0;
+    while (i < _nsecs) {
+        let is *Sec as s = &_secs[i];
+        _pad(&o, 16);
+        let is i64 as nm = shs.len;
+        _put(&shs, s.name, cast(i64, s.nlen) + 1);
+        _shdr(&sh, nm, cast(i64, s.stype), s.flags, o.len, s.body.len, 0, 0, s.align, 0);
+        if (s.stype != 8) { _put(&o, s.body.data, s.body.len); }
+        i = i + 1;
+    }
+    _pad(&o, 8);
+    let is i64 as nsym = shs.len;
+    _put(&shs, ".symtab", 8);
+    _shdr(&sh, nsym, 2, 0, o.len, st.len, cast(i64, isym) + 1, cast(i64, nloc), 8, 24);
+    _put(&o, st.data, st.len);
+    let is i64 as nstr = shs.len;
+    _put(&shs, ".strtab", 8);
+    _shdr(&sh, nstr, 3, 0, o.len, str.len, 0, 0, 1, 0);
+    _put(&o, str.data, str.len);
+    let is i32 as count with mut = isym + 2;
+    i = 0;
+    while (i < _nsecs) {
+        let is *Sec as s = &_secs[i];
+        if (s.rela.len > 0) {
+            let is i64 as r with mut = cast(i64, s.rela.data);
+            let is i64 as rend = r + s.rela.len;
+            while (r < rend) {
+                let is *i32 as ip = cast(*i32, r + 12);
+                let is i32 as m = *ip;
+                if (m == 0 - 1) { *ip = 0; }
+                else if (m < 0) { *ip = _secs[0 - 2 - m].index; }     // section symbols are numbered as sections
+                else { *ip = _syms[m].out; }
+                r = r + 24;
+            }
+            _pad(&o, 8);
+            let is i64 as nm = shs.len;
+            _put(&shs, ".rela", 5);
+            _put(&shs, s.name, cast(i64, s.nlen) + 1);
+            _shdr(&sh, nm, 4, 0, o.len, s.rela.len, cast(i64, isym), cast(i64, s.index), 8, 24);
+            _put(&o, s.rela.data, s.rela.len);
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    let is i64 as nss = shs.len;
+    _put(&shs, ".shstrtab", 10);
+    _shdr(&sh, nss, 3, 0, o.len, shs.len, 0, 0, 1, 0);
+    _put(&o, shs.data, shs.len);
+    _pad(&o, 8);
+    let is i64 as shoff = o.len;
+    _put(&o, sh.data, sh.len);
+
+    let is i64 as e = cast(i64, o.data);
+    *cast(*i64, e) = 282584257676671;       // 7f 'E' 'L' 'F', 64-bit, little-endian, version 1
+    *cast(*u16, e + 16) = cast(u16, 1);     // ET_REL
+    *cast(*u16, e + 18) = cast(u16, 62);    // x86_64
+    *cast(*u32, e + 20) = cast(u32, 1);
+    *cast(*i64, e + 40) = shoff;
+    *cast(*u16, e + 52) = cast(u16, 64);
+    *cast(*u16, e + 58) = cast(u16, 64);
+    *cast(*u16, e + 60) = cast(u16, count + 1);
+    *cast(*u16, e + 62) = cast(u16, count);
+
+    let is i64 as fd = io._open_write(out);
+    if (fd < 0) {
+        io.write_str(io.STDERR, "Error: cannot create ");
+        io.write_str(io.STDERR, out);
+        io.write_str(io.STDERR, "\n");
+        return 1;
+    }
+    let is i64 as w = io.write_all_fd(fd, o.data, o.len);
+    io._close_fd(fd);
+    if (w != o.len) { io.write_str(io.STDERR, "Error: cannot write output file\n"); return 1; }
+    return 0;
+}
+
+fn merge(paths as *i64, n as i32, root_prefix as *u8, root_len as i32, out as *u8) as i32 {
+    _nsecs = 0;
+    _nsyms = 0;
+    _csyms = 0;
+    _hash = cast(*i32, om.opt_alloc(cast(i64, HASH_SIZE) * 4));
+    let is i32 as i with mut = 0;
+    while (i < HASH_SIZE) { _hash[i] = 0 - 1; i = i + 1; }
+    i = 0;
+    while (i < n) {
+        if (_add(cast(*u8, paths[i]), root_prefix, root_len) != 0) { return 1; }
+        i = i + 1;
+    }
+    return _write(out);
+}

@@ -1,3 +1,4 @@
+use "obj_merge.cst" as objmerge;
 use "../std/mem.cst" as mem;
 use "../std/io.cst" as io;
 use "../std/time.cst" as time;
@@ -2353,6 +2354,59 @@ fn _obj_ok(path as *u8) as i32 {
     return 1;
 }
 
+// `-c -o x.o`: the modules emitted one by one as for an executable, in workers, then
+// put together in one object (obj_merge.cst).
+fn run_merged_obj(filename as *u8) as i32 {
+    let is i32 as flen = strlen(filename);
+    resolve_stdlib_dir();
+    sem.set_extra_paths(cast(*i64, &g_extra_paths), g_extra_path_count);
+    tgt.module_only_set(1);
+    irp.set_defer_optimize(1);
+    g_stream = 1;
+    let is i64 as prog_ptr with mut = 0;
+    if (compile_frontend(filename, flen, 1, g_cache_flags, cast(*u8, g_cache_dir), &prog_ptr) != 0) { return 1; }
+    if (prog_ptr == 0) { return 0; }
+    let is *u8 as prog = cast(*u8, prog_ptr);
+    // A program with a main keeps what it reaches; a library, everything.
+    irp.reach_from_entry(cast(*ird.IRProgram, prog), sc.get_mod_prefix(filename, flen), sc.get_mod_prefix_len(filename, flen));
+    cgd.set_opt_level(g_opt_level);
+    cg.cg_quiet = g_quiet;
+    cgd.set_snapshot_inline(1);
+    cgd.prepare_program(prog);
+
+    let is [4096]u8 as dirbuf;
+    let is *u8 as dir = cast(*u8, &dirbuf);
+    let is i32 as ol = strlen(cast(*u8, g_output_path));
+    if (ol > 4000) { io.write_str(io.STDERR, "Error: output path too long\n"); return 1; }
+    mem.memcpy(dir, cast(*u8, g_output_path), cast(i64, ol));
+    mem.memcpy(cast(*u8, cast(i64, dir) + ol), ".pobj", 6);
+    io.mkdir(dir);
+    let is [1025]i64 as tp;
+    let is [1025]i32 as tl;
+    let is i32 as ntask = _build_module_tasks(cast(*i64, &tp), cast(*i32, &tl), 1024);
+    let is *u8 as root_pp = sc.get_mod_prefix(filename, flen);
+    let is i32 as root_pl = sc.get_mod_prefix_len(filename, flen);
+    let is i32 as ws = _detect_jobs(ntask + 1);
+    let is i32 as st with mut = _fork_emit(prog, dir, filename, flen, cast(*i64, &tp), cast(*i32, &tl), ntask, root_pp, root_pl, ws);
+    prof.mem_collect();
+
+    let is [1025]i64 as objs;
+    let is i32 as n with mut = 0;
+    while (n <= ntask) {
+        if (n == 0) { objs[0] = cast(i64, _mo_path(dir, root_pp, root_pl, ".o", 2)); }
+        else { objs[n] = cast(i64, _mo_path(dir, cast(*u8, tp[n - 1]), tl[n - 1], ".o", 2)); }
+        n = n + 1;
+    }
+    if (st == 0) { st = objmerge.merge(cast(*i64, &objs), n, root_pp, root_pl, cast(*u8, g_output_path)); }
+    let is i32 as u with mut = 0;
+    while (u < n) { io.unlink(cast(*u8, objs[u])); u = u + 1; }
+    if (os.current() == os.OS_LINUX) { os.linux.rmdir(dir); }
+    if (st != 0) { return 1; }
+    if (g_quiet == 0) { io.write_str(io.STDOUT, "wrote: "); io.write_str(io.STDOUT, cast(*u8, g_output_path)); io.write_str(io.STDOUT, "\n"); }
+    prof.prof_print();
+    return 0;
+}
+
 // ── Parallel-by-default executable build ─────────────────────────────
 // A normal `caustic x.cst -o out` build, parallelized internally: ONE frontend
 // pass, the whole-program inline pass run in the parent (so cross-module
@@ -2613,6 +2667,10 @@ fn run_multi_file() as i32 {
         && tgt.target_get().arch == tgt.ARCH_X86_64
         && tgt.target_get().object_format == 1
         && tgt.debug_get() == 0 && g_debug_parser == 0 && g_debug_ir == 0) {
+        if (os.current() == os.OS_LINUX && g_emit_asm == 0 && g_lib_count == 0
+            && ldmod.g_shared == 0 && ldmod.g_freestanding == 0) {
+            return run_merged_obj(cast(*u8, g_input_files[0]));
+        }
         g_stream = 1;
         cgd.set_snapshot_inline(1);
     }
